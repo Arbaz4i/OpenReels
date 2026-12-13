@@ -1,0 +1,22 @@
+OpenShorts Studio reconstruction notes
+
+This project was reconstructed from the text source export supplied in chat.
+The export represented binary files with the literal marker [Binary file], so
+those original bytes were not available to include. All text source files in
+the export were restored.
+
+Replacements and fallbacks included in this ZIP:
+- UI screenshot/preview images in dashboard/public/screens/ are generated
+  illustrative stand-ins, not original product screenshots.
+- The screenshot-style before/after GIF is generated and illustrative.
+- Original MP4 demo files were not in the export; the landing/pricing UI falls
+  back to the available poster images.
+- Original bundled WOFF2/TTF files were not in the export. Dashboard and hook
+  previews use system font stacks; backend rendering selects installed
+  Liberation/Noto system fonts where available.
+- Docker and CI frontend install steps use npm install because the export did
+  not contain package-lock files.
+
+Core backend, React dashboard, API/MCP code, Docker configuration, render
+service, documentation, and tests were recovered from the supplied text.
+See START_HERE.md for setup.
