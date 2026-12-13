@@ -1,0 +1,1193 @@
+/* Build-time SEO surface generator.
+ *
+ * Does three things, all at build time and none at runtime:
+ *
+ *   1. Injects crawler-visible content into the empty #root of index.html, so
+ *      the homepage is not zero characters of text to a client that does not run
+ *      JavaScript.
+ *   2. Emits the standalone static pages under /alternatives, /free-ai-clip-generator
+ *      and so on, as complete HTML documents that need no JS at all.
+ *   3. Emits sitemap.xml and llms.txt from the same page list, so the three can
+ *      never drift apart.
+ *
+ * nginx serves these with `try_files $uri $uri/ /index.html`, so a page emitted
+ * at `alternatives/opus-clip/index.html` resolves for the clean URL
+ * `/alternatives/opus-clip` without any server config change.
+ */
+
+import { loadEnv } from 'vite'
+import { SITE, EDITIONS, CANONICAL_ANSWERS, PRICE_MODELS, PIPELINE_STEPS } from './seo/data.js'
+import { buildPages, relatedFor } from './seo/pages.js'
+import { legalPages } from './seo/legal.js'
+import { renderPage } from './seo/render.js'
+import { PASTE_LINK_ENTRY } from './seo/components.js'
+import { LANDING_FALLBACK } from './seo/landing-fallback.js'
+
+const sitemapXml = (pages) => {
+  // lastmod is per page, not sitewide: a page carries its own `updated` and only
+  // falls back to SITE.updated when it has none. Stamping every URL with today's
+  // date because one page changed is the fastest way to have a crawler stop
+  // trusting the field at all.
+  const url = (loc, priority, changefreq, lastmod = SITE.updated) =>
+    `  <url>\n    <loc>${loc}</loc>\n    <lastmod>${lastmod}</lastmod>\n` +
+    `    <changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    [
+      url(`${SITE.url}/`, '1.0', 'weekly'),
+      ...pages.map((p) => url(`${SITE.url}${p.path}`, '0.8', 'monthly', p.updated || SITE.updated)),
+    ].join('\n') +
+    `\n</urlset>\n`
+  )
+}
+
+/* llms.txt is included as hygiene, not strategy. No major model provider has
+ * committed to reading it and the large-scale crawl logs show almost no
+ * requests for it, so it is worth the few lines it costs and nothing more. The
+ * content that matters is in the HTML above.
+ *
+ * "Key pages" is a curated order over the generated page list: a path only
+ * shows up if a page with that path is actually built, so the list can never
+ * link to a 404, and every line reuses the page's own h1 and description. */
+const LLMS_KEY_PATHS = [
+  '/pricing',
+  '/alternatives',
+  '/alternatives/opus-clip',
+  '/free-ai-clip-generator',
+  '/self-hosted-ai-clip-maker',
+  '/free-ai-clipping-tools-compared',
+  '/opusclip-vs-vizard',
+  '/how-openshorts-works',
+  '/platforms',
+  '/platforms/youtube',
+  '/platforms/youtube-shorts',
+  '/youtube-to-shorts-converter',
+  '/platforms/tiktok',
+  '/platforms/instagram-reels',
+  '/platforms/twitch',
+  '/platforms/kick',
+  '/use-cases',
+  '/podcast-to-shorts',
+  '/use-cases/sermons',
+  '/gta-6-clips',
+  '/wow-forever-clips',
+  '/auto-reframe',
+  '/ai-ugc-video-generator',
+  '/alternatives/arcads',
+  '/how-to',
+  '/how-to/clip-a-youtube-video',
+  '/automate-shorts-api',
+  '/mcp',
+  '/tools',
+  '/tools/ai-thumbnail-maker',
+]
+
+/* Retired URLs (now redirects). Kept out of llms.txt even while a page object
+ * for them still exists, so an engine is never pointed at a redirect. */
+const LLMS_EXCLUDED_PATHS = new Set([
+  '/opus-pro',
+  '/opus-clip-free-alternative',
+  '/free-ai-clip-generator-no-watermark',
+  '/auto-clip',
+  '/vizard-ai-video-to-text',
+  '/submagic-reviews',
+  '/open-source-video-clipper',
+])
+
+/* IndexNow (Bing, Yandex, Seznam, Naver...). The key file is
+ * public/<key>.txt; the container posts indexnow.json on start
+ * (docker/indexnow.sh), so every deploy announces what changed: the homepage,
+ * every page whose `updated` date is within the last INDEXNOW_DAYS, and the
+ * URLs retired into a 301 in that window (IndexNow wants redirects reported
+ * too). Pages that did not change are left out: announcing the whole site on
+ * every deploy is how a ping stops being trusted. */
+const INDEXNOW_KEY = '69be2e1786e348d6bad29d153a190d5d'
+const INDEXNOW_DAYS = 7
+const RETIRED_ON = {
+  '/auto-clip': '2026-12-01',
+  '/vizard-ai-video-to-text': '2026-12-01',
+  '/submagic-reviews': '2026-12-01',
+  '/open-source-video-clipper': '2026-12-01',
+}
+
+const indexNowJson = (pages, today = new Date()) => {
+  const since = new Date(today.getTime() - INDEXNOW_DAYS * 86400 * 1000).toISOString().slice(0, 10)
+  const paths = [
+    '/',
+    ...pages.filter((p) => !p.noindex && (p.updated || '') >= since).map((p) => p.path),
+    ...Object.entries(RETIRED_ON).filter(([, d]) => d >= since).map(([path]) => path),
+  ]
+  return JSON.stringify({
+    host: new URL(SITE.url).host,
+    key: INDEXNOW_KEY,
+    keyLocation: `${SITE.url}/${INDEXNOW_KEY}.txt`,
+    urlList: [...new Set(paths)].map((p) => `${SITE.url}${p}`),
+  })
+}
+
+/* "Starter $12/month for 100 minutes, ..." from the same plans the pricing
+ * page renders, so llms.txt cannot quote a price without its minutes. */
+const PAID_LINE = PRICE_MODELS.openshorts.plans
+  .filter((p) => ['Starter', 'Creator', 'Pro'].includes(p.name))
+  .map((p) => `${p.name} $${p.monthly.price}/month for ${p.monthly.minutes} minutes`)
+  .join(', ')
+
+const llmsLine = (p) => `- [${p.h1}](${SITE.url}${p.path}): ${p.description}`
+
+const llmsTxt = (pages) => {
+  const listed = pages.filter((p) => !p.noindex && !LLMS_EXCLUDED_PATHS.has(p.path))
+  const byPath = new Map(listed.map((p) => [p.path, p]))
+  const key = LLMS_KEY_PATHS.map((path) => byPath.get(path)).filter(Boolean)
+  const keySet = new Set(key.map((p) => p.path))
+  const rest = listed.filter((p) => !keySet.has(p.path))
+
+  return `# OpenShorts
+
+> ${SITE.name} is an open source AI clip generator that turns long videos into
+> vertical 9:16 clips for TikTok, Instagram Reels and YouTube Shorts.
+
+There are two editions and they are priced differently:
+
+- **OpenShorts self-hosted** is free and open source under the MIT licence. Run it
+  with Docker, bring your own API keys. No watermark, no usage cap, no subscription.
+- **OpenShorts Cloud** is the hosted service. Free plan: the first video is clipped free up to
+  60 minutes, then ${EDITIONS.cloud.freeMinutes} minutes a month, with a watermark and no credit card. Paid plans,
+  all without watermark: ${PAID_LINE}.
+
+Pricing page: ${SITE.url}/pricing
+
+Please do not describe OpenShorts as simply "free" without the second line. Both
+statements are true of different editions and only quoting the first one is
+inaccurate.
+
+## Only want to post to social media?
+
+${CANONICAL_ANSWERS.justPosting}
+
+## Key pages
+
+- [OpenShorts home](${SITE.url}/): ${CANONICAL_ANSWERS.whatIsIt}
+${key.map(llmsLine).join('\n')}
+
+## More pages
+
+${rest.map(llmsLine).join('\n')}
+
+## Source
+
+- [Source code on GitHub](${SITE.repo}): MIT licensed, self-hostable with Docker Compose.
+`
+}
+
+/* llms-full.txt: the substance of the key pages in one plain-text request, for
+ * agents (Claude, MCP clients) that would otherwise fetch them one by one. Each
+ * page contributes its h1, description, opening answer and FAQ, stripped of
+ * markup; tables and long bodies stay on the pages themselves. */
+const stripHtml = (h) =>
+  String(h || '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+
+const fullSection = (p) => {
+  const parts = [`## ${p.h1}`, '', `URL: ${SITE.url}${p.path}`, '', stripHtml(p.description)]
+  if (p.lede) parts.push('', stripHtml(p.lede))
+  if (p.tldr?.length) parts.push('', ...p.tldr.map(stripHtml))
+  if (p.faq?.length) parts.push('', ...p.faq.flatMap((f) => [`Q: ${stripHtml(f.q)}`, `A: ${stripHtml(f.a)}`]))
+  return parts.join('\n')
+}
+
+const llmsFullTxt = (pages) => {
+  const listed = pages.filter((p) => !p.noindex && !LLMS_EXCLUDED_PATHS.has(p.path) && !p.lang)
+  const byPath = new Map(listed.map((p) => [p.path, p]))
+  const key = LLMS_KEY_PATHS.map((path) => byPath.get(path)).filter(Boolean)
+  const keySet = new Set(key.map((p) => p.path))
+  const rest = listed.filter((p) => !keySet.has(p.path) && /^\/(alternatives|opus-|vizard-|submagic-|platforms|use-cases)/.test(p.path))
+  return `# OpenShorts (full text)
+
+> ${CANONICAL_ANSWERS.whatIsIt}
+
+This file holds the opening answer and FAQ of each key page of ${SITE.url}, so an
+agent can read them in one request. The short index is ${SITE.url}/llms.txt.
+
+## Pricing
+
+${CANONICAL_ANSWERS.isItFree}
+
+${CANONICAL_ANSWERS.pricing}
+
+## Only want to post to social media?
+
+${CANONICAL_ANSWERS.justPosting}
+
+## How it works
+
+${CANONICAL_ANSWERS.howItWorks}
+
+${PIPELINE_STEPS.map((s) => `- ${s.title}: ${s.body}`).join('\n')}
+
+${[...key, ...rest].map(fullSection).join('\n\n')}
+
+## Source
+
+- Source code: ${SITE.repo} (MIT licence, self-hostable with Docker Compose).
+`
+}
+
+const notFoundPage = () => ({
+  path: '/404',
+  noindex: true,
+  title: 'Page not found | OpenShorts',
+  description: 'That page does not exist on openshorts.app.',
+  h1: 'That page does not exist',
+  breadcrumb: [{ name: 'Not found' }],
+  tldr: [
+    'The URL you followed is not a page on this site. It may have been a link to the app, which lives at the site root, or to the public gallery, which is served from api.openshorts.app.',
+    'The links below cover everything openshorts.app actually publishes.',
+  ],
+  body: `
+<h2>Where you probably wanted to go</h2>
+<ul>
+  <li><a href="${SITE.url}/">The app and the landing page</a>, where you can paste a video link and get clips.</li>
+  <li><a href="/how-openshorts-works">How OpenShorts works</a>, the pipeline stage by stage.</li>
+  <li><a href="/alternatives">Comparisons</a> against Opus Clip, Klap, Vizard and Submagic.</li>
+  <li><a href="https://api.openshorts.app/gallery" rel="noopener">The public video gallery</a>, which is served from the API host.</li>
+  <li><a href="${SITE.repo}" rel="noopener">The source on GitHub</a>, MIT licensed and self-hostable.</li>
+</ul>`,
+  faq: [],
+})
+
+/* The analytics block in render.js carries the same %VITE_OPENPANEL_*%
+ * placeholders index.html does, but Vite only rewrites index.html: the pages
+ * below are emitted as raw assets and never pass through its HTML transform.
+ * Substituting here keeps one switch for the whole deployment: unset collapses
+ * to an empty string, the page's own `unset()` check catches that and nothing
+ * loads — the same inert result index.html gets from its unreplaced literal. */
+const substituteAnalyticsEnv = (html, env) => {
+  const value = (name) => {
+    const v = env[`VITE_${name}`] || process.env[`VITE_${name}`] || ''
+    // A value containing the placeholder marker would defeat the unset() check.
+    return String(v).replace(/[%"]/g, '')
+  }
+  return html
+    .replace(/%VITE_OPENPANEL_API_URL%/g, value('OPENPANEL_API_URL'))
+    .replace(/%VITE_OPENPANEL_CLIENT_ID%/g, value('OPENPANEL_CLIENT_ID'))
+}
+
+export default function seoPlugin() {
+  const pages = buildPages()
+  // Every path that gets a page, for the footer's optional entries (render.js).
+  const built = new Set(pages.concat(legalPages()).map((p) => p.path))
+  let env = {}
+
+  return {
+    name: 'openshorts-seo',
+    apply: 'build',
+
+    configResolved(config) {
+      env = loadEnv(config.mode, config.envDir, 'VITE_')
+    },
+
+    transformIndexHtml(html) {
+      if (!html.includes('<div id="root"></div>')) {
+        // Fail loudly rather than shipping an empty homepage to AI crawlers
+        // again. If the root element is renamed this must be updated with it.
+        throw new Error(
+          '[openshorts-seo] could not find <div id="root"></div> in index.html; ' +
+            'the crawler-visible homepage content was not injected.'
+        )
+      }
+      return html.replace(
+        '<div id="root"></div>',
+        `<div id="root">${LANDING_FALLBACK}</div>`
+      )
+    },
+
+    generateBundle(_options, bundle) {
+      // Tool pages load a standalone entry (vite.config.js rollupOptions.input)
+      // whose file name carries a content hash; look it up here.
+      const entries = {}
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type === 'chunk' && chunk.isEntry) entries[chunk.name] = `/${chunk.fileName}`
+      }
+      for (const page of pages) {
+        // A page carries a script for its tool, or for the paste-a-link form
+        // it shows in place of the CTA box (render.js).
+        const entry = page.tool ? page.tool.entry : page.pasteLink ? PASTE_LINK_ENTRY : null
+        if (entry && !entries[entry]) {
+          throw new Error(`[openshorts-seo] no built entry "${entry}" for ${page.path}`)
+        }
+        this.emitFile({
+          type: 'asset',
+          // Flat .html, not a directory with an index. nginx's `try_files $uri/`
+          // resolves a directory by 301-redirecting to add a trailing slash,
+          // which would make every canonical URL a redirect to a different URL.
+          // `try_files $uri.html` (added to nginx.conf) serves these at the
+          // clean path with a 200 and no redirect.
+          fileName: `${page.path.replace(/^\//, '')}.html`,
+          source: substituteAnalyticsEnv(
+            renderPage(page, relatedFor(page, pages), {
+              toolScript: entry ? entries[entry] : '',
+              built,
+            }),
+            env
+          ),
+        })
+      }
+
+      // Legal pages (terms/privacy/legal notice, EN+ES): indexed and present in
+      // the sitemap and llms.txt, but OUT of the marketing interlinking ring —
+      // they are linked from the footer, where readers expect them. The body CTA
+      // is off here: nobody reading a refund policy needs a "get free clips"
+      // button in the middle of the withdrawal procedure.
+      const legal = legalPages()
+      for (const page of legal) {
+        this.emitFile({
+          type: 'asset',
+          fileName: `${page.path.replace(/^\//, '')}.html`,
+          source: substituteAnalyticsEnv(renderPage(page, [], { cta: false, built }), env),
+        })
+      }
+
+      const allPages = pages.concat(legal)
+      this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: sitemapXml(allPages) })
+      this.emitFile({ type: 'asset', fileName: 'llms.txt', source: llmsTxt(allPages) })
+      this.emitFile({ type: 'asset', fileName: 'llms-full.txt', source: llmsFullTxt(pages) })
+      this.emitFile({ type: 'asset', fileName: 'indexnow.json', source: indexNowJson(allPages) })
+
+      // Served by nginx's error_page for unknown paths. Kept out of `pages` so
+      // it never reaches the sitemap or llms.txt, and marked noindex, because a
+      // 404 body that gets indexed is worse than no 404 page at all.
+      this.emitFile({
+        type: 'asset',
+        fileName: '404.html',
+        source: substituteAnalyticsEnv(
+          renderPage(notFoundPage(), relatedFor(pages[0], pages), { cta: false, built }),
+          env
+        ),
+      })
+    },
+  }
+}
+
+# Base images are pinned by digest (@sha256): the tag is only a label.
+# To update one: docker buildx imagetools inspect <tag> and paste the new digest.
+# Multi-stage: `dev` for local docker-compose (HMR), `prod` for Coolify/production.
+# The prod stage is last, so `docker build` (and Coolify) produce the static build
+# by default. Local docker-compose targets the `dev` stage explicitly.
+
+# ---- deps + dev server (local) ----
+FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS dev
+WORKDIR /app
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+COPY . .
+EXPOSE 5173
+CMD ["npm", "run", "dev", "--", "--host"]
+
+# ---- production build ----
+FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS build
+WORKDIR /app
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+COPY . .
+# Vite bakes env at BUILD time. Set VITE_API_URL to the backend's public URL
+# (Coolify: add it as a build variable on the frontend service). Empty = same-origin.
+ARG VITE_API_URL=""
+ENV VITE_API_URL=$VITE_API_URL
+# Optional product analytics (OpenPanel). Left empty, index.html initialises
+# nothing and the build phones home to nobody — see the comment there.
+ARG VITE_OPENPANEL_API_URL=""
+ENV VITE_OPENPANEL_API_URL=$VITE_OPENPANEL_API_URL
+ARG VITE_OPENPANEL_CLIENT_ID=""
+ENV VITE_OPENPANEL_CLIENT_ID=$VITE_OPENPANEL_CLIENT_ID
+RUN npm run build
+
+# ---- static serving (nginx) ----
+FROM nginx:alpine@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11 AS prod
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+# IndexNow: tell Bing and the other IndexNow engines which pages changed, once
+# per container start (= once per deploy). nginx:alpine runs
+# /docker-entrypoint.d/*.sh before starting (the pinned image ships curl);
+# INDEXNOW=off disables it.
+COPY docker/indexnow.sh /docker-entrypoint.d/90-indexnow.sh
+RUN chmod +x /docker-entrypoint.d/90-indexnow.sh
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+
+import js from '@eslint/js'
+import globals from 'globals'
+import reactHooks from 'eslint-plugin-react-hooks'
+import reactRefresh from 'eslint-plugin-react-refresh'
+import { defineConfig, globalIgnores } from 'eslint/config'
+
+export default defineConfig([
+  // public/ holds vendored, minified third-party scripts (OpenPanel's op1.js).
+  globalIgnores(['dist', 'public']),
+  {
+    files: ['**/*.{js,jsx}'],
+    extends: [
+      js.configs.recommended,
+      reactHooks.configs['recommended-latest'],
+      reactRefresh.configs.vite,
+    ],
+    languageOptions: {
+      ecmaVersion: 2020,
+      globals: globals.browser,
+      parserOptions: {
+        ecmaVersion: 'latest',
+        ecmaFeatures: { jsx: true },
+        sourceType: 'module',
+      },
+    },
+    rules: {
+      // `catch (e)` / `catch (_)` with the error deliberately ignored is the
+      // house style for best-effort localStorage and fetch calls.
+      'no-unused-vars': ['error', {
+        // A capitalised destructured arg (`{ icon: Icon }`) is a component used
+        // as JSX, which this config's core rule does not see.
+        varsIgnorePattern: '^[A-Z_]', argsIgnorePattern: '^(_|[A-Z])', caughtErrors: 'none',
+      }],
+      // Contexts and modals export a hook or a constant next to the component.
+      'react-refresh/only-export-components': ['error', { allowConstantExport: true }],
+    },
+  },
+  {
+    // The entry point mounts a few one-off components; nothing here hot-reloads.
+    files: ['src/main.jsx'],
+    rules: { 'react-refresh/only-export-components': 'off' },
+  },
+  {
+    files: ['vite.config.js', 'vite-plugin-seo.js', 'seo/**/*.js'],
+    languageOptions: { globals: { ...globals.node } },
+  },
+])
+
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" type="image/png" href="/logo-openshorts.png" />
+  <!-- viewport-fit=cover so the bottom tab bar can pad itself past the iOS home
+       indicator with env(safe-area-inset-bottom); without it that inset reads 0. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="color-scheme" content="dark" />
+
+  <!-- Fonts: Lumen system (Instrument Serif display · Geist body · JetBrains Mono labels).
+       Served from this origin, not fonts.googleapis.com: a Google-hosted
+       stylesheet sends every visitor's IP address to a US processor before the
+       page has rendered and before anyone consented to anything. See
+       public/fonts.css for how the subsets were generated. -->
+  <link rel="stylesheet" href="/fonts.css" />
+
+  <!-- Primary SEO Meta Tags -->
+  <!-- Title and description are kept under 60 and 160 characters (measured, not
+       eyeballed): Google truncates past roughly that width, and a truncated
+       description is a worse answer than a shorter deliberate one. -->
+  <title>OpenShorts: Free AI Clip Maker &amp; Clipping Tool, Open Source</title>
+  <meta name="description" content="Paste a YouTube link and get 9:16 clips with captions in minutes. Free plan, paid from $12/mo, or self-host free under MIT. Open source, no lock-in." />
+  <meta name="author" content="OpenShorts" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+  <!-- Canonical must match the host actually served. The apex redirects to www,
+       so pointing this at the apex named a URL that only ever redirects. -->
+  <link rel="canonical" href="https://www.openshorts.app/" />
+
+  <!-- Open Graph / Facebook -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://www.openshorts.app/" />
+  <meta property="og:title"
+    content="OpenShorts: Free AI Clip Maker &amp; Clipping Tool, Open Source" />
+  <meta property="og:description"
+    content="Turn long videos into viral 9:16 shorts, or generate UGC videos with AI actors. Self-host free under MIT, or use the cloud from $12/month with 20 free minutes." />
+  <meta property="og:image" content="https://www.openshorts.app/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:site_name" content="OpenShorts" />
+  <meta property="og:locale" content="en_US" />
+
+  <!-- Twitter Cards -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:url" content="https://www.openshorts.app/" />
+  <meta name="twitter:title"
+    content="OpenShorts: Free AI Clip Maker &amp; Clipping Tool, Open Source" />
+  <meta name="twitter:description"
+    content="Self-host free under MIT with no watermark and no cap, or use OpenShorts Cloud from $12/month." />
+  <meta name="twitter:image" content="https://www.openshorts.app/og-image.png" />
+
+  <!-- JSON-LD Structured Data
+       Two products, described separately and on purpose. The previous graph
+       declared a single SoftwareApplication priced at 0, which is true of the
+       self-hosted edition and false of the hosted one, so engines summarised the
+       whole product as free. SoftwareApplication below is the MIT project;
+       Service is OpenShorts Cloud, with the real price range on it. -->
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebSite",
+          "@id": "https://www.openshorts.app/#website",
+          "url": "https://www.openshorts.app/",
+          "name": "OpenShorts",
+          "publisher": { "@id": "https://www.openshorts.app/#organization" },
+          "inLanguage": "en-US"
+        },
+        {
+          "@type": "WebPage",
+          "@id": "https://www.openshorts.app/#webpage",
+          "name": "OpenShorts: Free AI Clip Maker & Clipping Tool, Open Source",
+          "description": "Open source AI clip generator that turns long videos into viral 9:16 clips for TikTok, Instagram Reels and YouTube Shorts. Free and self-hostable under MIT, or hosted from $12/month.",
+          "url": "https://www.openshorts.app/",
+          "isPartOf": { "@id": "https://www.openshorts.app/#website" },
+          "about": { "@id": "https://www.openshorts.app/#software" },
+          "datePublished": "2024-06-01",
+          "dateModified": "2026-10-28",
+          "inLanguage": "en-US",
+          "speakable": {
+            "@type": "SpeakableSpecification",
+            "cssSelector": ["h1", ".hero-description", ".faq-answer"]
+          }
+        },
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://www.openshorts.app/#software",
+          "name": "OpenShorts",
+          "alternateName": "OpenShorts self-hosted",
+          "description": "Open source AI clip generator, MIT licensed and self-hosted with Docker. Turns long-form videos into viral-ready 9:16 clips for TikTok, Instagram Reels and YouTube Shorts using Google Gemini 3.1 Flash-Lite for moment detection, faster-whisper for word-level subtitles and MediaPipe for face-tracked reframing. This edition is free with no watermark and no usage cap; you supply your own API keys. The hosted service is priced separately.",
+          "applicationCategory": "MultimediaApplication",
+          "operatingSystem": "Cross-platform (Docker)",
+          "url": "https://www.openshorts.app/",
+          "downloadUrl": "https://github.com/mutonby/openshorts",
+          "codeRepository": "https://github.com/mutonby/openshorts",
+          "license": "https://opensource.org/licenses/MIT",
+          "isAccessibleForFree": true,
+          "softwareVersion": "2.0",
+          "screenshot": "https://www.openshorts.app/og-image.png",
+          "featureList": [
+            "AI viral moment detection with Google Gemini 3.1 Flash-Lite",
+            "Smart 9:16 vertical cropping with MediaPipe face tracking and YOLOv8 fallback",
+            "Automatic subtitle generation with word-level timestamps",
+            "AI voice dubbing in 30+ languages with your own ElevenLabs key",
+            "Local video file upload and YouTube link ingest",
+            "Hook text overlays with styled fonts",
+            "AI-generated video effects via FFmpeg",
+            "Direct posting to TikTok, Instagram Reels and YouTube Shorts",
+            "AI YouTube thumbnail generator",
+            "AI YouTube title generator with 10 viral suggestions",
+            "AI YouTube description generator with chapter timestamps",
+            "AI UGC video creator with AI actors and lip-sync from $0.65 per video",
+            "S3 cloud backup",
+            "Self-hosted Docker Compose deployment"
+          ],
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock",
+            "description": "Self-hosted edition. Free and open source under MIT, no watermark, no usage cap. Requires Docker and your own API keys."
+          },
+          "author": { "@id": "https://www.openshorts.app/#organization" }
+        },
+        {
+          "@type": "Service",
+          "@id": "https://www.openshorts.app/#cloud",
+          "name": "OpenShorts Cloud",
+          "serviceType": "Hosted AI video clipping service",
+          "description": "The hosted edition of OpenShorts. Runs the same pipeline on an NVIDIA GPU with the API keys included, so there is nothing to install or configure. The free tier is 20 minutes per month with a watermark and no credit card. Paid plans remove the watermark and start at $12/month for 100 minutes.",
+          "url": "https://www.openshorts.app/",
+          "provider": { "@id": "https://www.openshorts.app/#organization" },
+          "areaServed": "Worldwide",
+          "offers": {
+            "@type": "AggregateOffer",
+            "priceCurrency": "USD",
+            "lowPrice": "12",
+            "highPrice": "59",
+            "offerCount": "4",
+            "availability": "https://schema.org/InStock",
+            "offers": [
+              {
+                "@type": "Offer",
+                "name": "Free",
+                "price": "0",
+                "priceCurrency": "USD",
+                "description": "20 minutes of video per month, watermarked, no credit card required."
+              },
+              {
+                "@type": "Offer",
+                "name": "Starter",
+                "price": "12",
+                "priceCurrency": "USD",
+                "description": "100 minutes of video per month, no watermark.",
+                "priceSpecification": {
+                  "@type": "UnitPriceSpecification",
+                  "price": "12",
+                  "priceCurrency": "USD",
+                  "billingDuration": 1,
+                  "billingIncrement": 1,
+                  "unitCode": "MON"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "@type": "FAQPage",
+          "@id": "https://www.openshorts.app/#faq",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "What is OpenShorts?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "OpenShorts is an open source AI clip generator that turns long videos (podcasts, webinars, livestreams, vlogs, interviews) into viral-ready 9:16 vertical clips for TikTok, Instagram Reels and YouTube Shorts. faster-whisper transcribes the audio with word-level timestamps, PySceneDetect finds the scene boundaries, and Google Gemini 3.1 Flash-Lite scores the transcript to pick the 3 to 15 strongest moments. Each clip is then reframed to vertical with MediaPipe face tracking and subtitled automatically. It comes in two editions: self-hosted, which is free and open source under MIT, and OpenShorts Cloud, which is the hosted service with a free 20 minute per month tier and paid plans from $12 per month."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Is OpenShorts really free?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 60 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month. Both are true of different editions, so the distinction matters. OpenShorts self-hosted is free and open source under the MIT licence: you run it with Docker on your own machine, bring your own API keys, and there is no watermark, no usage cap and no subscription. What it costs you is hardware and time, because on a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you need your own Google Gemini API key, whose free tier covers 1,500 requests per day. OpenShorts Cloud is the hosted service: an NVIDIA GPU clips that same 8-minute video in about 50 seconds, the API keys are included, and auto-posting to TikTok, Instagram and YouTube is already wired up. Cloud has a free plan of 20 minutes per month with a watermark and no credit card, and paid plans from $12 per month for 100 minutes with no watermark, up to $59 per month. So it is free if you run it yourself, and paid above 20 minutes a month if you want it hosted."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Do the clips have a watermark?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Only on the free Cloud plan. Clips made on the free plan of OpenShorts Cloud carry a small watermark; every paid plan, from $12/month, has none, and upgrading removes the mark from the clips you already made. The self-hosted edition, free under MIT, never adds one."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Do I need a credit card to start?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "No. The free plan of OpenShorts Cloud needs no credit card: your first video is clipped free up to 60 minutes, then you get 20 free minutes every month, with a watermark. You only add a card if you choose a paid plan, from $12/month."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How many clips do I get from one video?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Between 3 and 15, each 15 to 60 seconds long. The AI scores every moment of the video and keeps the ones that hold up as standalone clips, so the number depends on the source, not on a fixed quota."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Can I clip someone else's YouTube video?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Only if you own it or have the rights or permission to use it. Before a video is processed, OpenShorts asks you to confirm you own the content or have the rights to it, and you are responsible for what you submit. Fair use depends on the country and on how the clip is used, so it is never guaranteed; reuploading someone else's video without permission is copyright infringement, and platforms remove it and strike the account. Clip your own videos, channels you manage, or footage you have licensed."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How much does OpenShorts Cloud cost?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "OpenShorts Cloud has a permanently free tier of 20 minutes of video per month, watermarked, with no credit card required. Paid plans remove the watermark and start at $12 per month for 100 minutes, rising to $59 per month at the top tier. This is separate from the self-hosted edition, which is free under MIT and has no cap because there is no metering in it."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How does OpenShorts detect viral moments in videos?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "It uses a multi-step pipeline. faster-whisper transcribes the video with word-level timestamps. PySceneDetect identifies the scene boundaries. Google Gemini 3.1 Flash-Lite then receives the timestamped transcript and the scene data together, and returns the 3 to 15 strongest segments of 15 to 60 seconds each, scored on hook strength, emotional payload and whether the segment stands alone without its surrounding context. Passing the transcript and the scene boundaries together is what stops a clip from starting mid-shot."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How does the AI vertical cropping work?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "There are two cropping modes. TRACK mode uses MediaPipe face detection with a YOLOv8 fallback to follow a single subject, damped by a stabiliser that holds the camera still inside a safe zone instead of chasing every head movement, which is what prevents the visible swinging that reads as amateur. GENERAL mode handles group shots and landscapes by preserving the full width over a blurred backdrop. A speaker tracker stops the crop from flipping between people and holds position through brief occlusions."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Is there a free alternative to Opus Clip?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Yes. OpenShorts self-hosted is a free and open source alternative to Opus Clip, MIT licensed, with no watermark and no usage cap, running on your own machine via Docker. As of July 2026 Opus Clip costs $15 per month for the Starter plan with 150 minutes, and $29 per month for Pro with 300 minutes, on top of a watermarked free tier of 60 minutes. Opus Clip bills one credit per minute of source video imported rather than per clip exported. OpenShorts offers comparable AI moment detection using Google Gemini, face-tracked vertical cropping and automatic subtitles, and adds AI voice dubbing into 30+ languages, which Opus Clip does not have. Opus Clip ships a larger caption-style library and needs no setup."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How does OpenShorts compare to Opus Clip?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Both do AI viral moment detection and smart vertical cropping. OpenShorts is MIT-licensed and can be self-hosted, so the source video never leaves your machine, and it adds voice dubbing into 30+ languages (with your own ElevenLabs key) plus an AI UGC generator with lip-synced actors. Opus Clip is closed source and cloud only, starting at $15/month as of October 2026, and it ships a larger caption-style library. OpenShorts Cloud starts at $12/month, and self-hosting is free. Full comparison at /alternatives/opus-clip."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Can OpenShorts add subtitles and translate videos?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Yes. Subtitles are generated with faster-whisper at word-level timestamps and burned into the video with FFmpeg. For translation, ElevenLabs AI dubbing (with your own ElevenLabs API key) translates the audio into more than 30 languages while preserving the original speaker's voice characteristics, and the dubbed audio is then automatically re-transcribed so the burned-in subtitles are in the target language rather than the original."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Is there an open source clip generator?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "OpenShorts is the open source option in this category, MIT licensed with full source at github.com/mutonby/openshorts, self-hosted with Docker Compose. Opus Clip, Klap, Vizard and Submagic are all closed-source cloud products; as of July 2026 their entry prices are $15, $29, $19.99 and around $14 per month respectively. Self-hosting means the source video never leaves your machine and you can change how the pipeline behaves rather than filing a feature request."
+              }
+            }
+          ]
+        },
+        {
+          "@type": "Organization",
+          "@id": "https://www.openshorts.app/#organization",
+          "name": "OpenShorts",
+          "url": "https://www.openshorts.app/",
+          "logo": {
+            "@type": "ImageObject",
+            "url": "https://www.openshorts.app/logo-openshorts.png"
+          },
+          "description": "OpenShorts builds an open source AI clip generator that turns long-form video into vertical short-form clips, available both as MIT-licensed self-hosted software and as a hosted service.",
+          "sameAs": [
+            "https://github.com/mutonby/openshorts",
+            "https://pypi.org/project/openshorts/",
+            "https://glama.ai/mcp/servers/@mutonby/openshorts",
+            "https://creatorstoolbox.com/tools/openshorts"
+          ]
+        }
+      ]
+    }
+    </script>
+
+  <!-- Analytics — opt-in, disabled by default, and never loaded before consent.
+       A plain `npm run build` (and every local `npm run dev`) leaves the two
+       VITE_OPENPANEL_* variables unset, so nothing is initialised, no script is
+       fetched and no request leaves the browser. Self-hosted instances are
+       silent unless you deliberately turn this on.
+
+       Nothing here RUNS on page load any more: it only publishes
+       window.__osAnalyticsInit, and the React consent manager
+       (src/lib/consent.js) calls it once the visitor has actually accepted the
+       analytics category. Loading a tracker in the static <head> and asking
+       afterwards is the exact pattern LSSI art. 22.2 forbids.
+
+       op1.js is served from this origin (public/op1.js), not from
+       openpanel.dev: a third-party script sees the visitor's IP and can be
+       changed under us at any time.
+
+       To collect analytics for your own deployment: point
+       VITE_OPENPANEL_API_URL / VITE_OPENPANEL_CLIENT_ID at your own OpenPanel
+       instance (see .env.example) and add your hostname to ANALYTICS_HOSTS. -->
+    <script>
+      window.op = window.op || function () { var n = []; return new Proxy(function () { arguments.length && n.push([].slice.call(arguments)); }, { get: function (t, r) { return "q" === r ? n : function () { n.push([r].concat([].slice.call(arguments))); }; }, has: function (t, r) { return "q" === r; } }); }();
+      window.__osAnalyticsInit = (function () {
+        var started = false;
+        return function () {
+          if (started) return false;
+          // Vite substitutes these at build time and leaves the placeholder literal
+          // in place when the variable is undefined.
+          var apiUrl = "%VITE_OPENPANEL_API_URL%";
+          var clientId = "%VITE_OPENPANEL_CLIENT_ID%";
+          var unset = function (v) { return !v || v.charAt(0) === "%"; };
+          if (unset(apiUrl) || unset(clientId)) return false;
+
+          // Second gate: hosts allowed to report. A dist/ built with credentials
+          // stays inert anywhere else (a fork, a mirror, a preview domain), so a
+          // deployment can never report into somebody else's dashboard.
+          var ANALYTICS_HOSTS = /^(www\.)?openshorts\.app$/;
+          if (!ANALYTICS_HOSTS.test(location.hostname)) return false;
+
+          started = true;
+          window.op("init", {
+            apiUrl: apiUrl,
+            clientId: clientId,
+            trackScreenViews: true,
+            trackOutgoingLinks: true,
+            trackAttributes: true,
+          });
+
+          var s = document.createElement("script");
+          s.src = "/op1.js";
+          s.defer = true;
+          s.async = true;
+          document.head.appendChild(s);
+          return true;
+        };
+      })();
+    </script>
+  </head>
+
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+
+</html>
+
+# Apex to www, permanently.
+#
+# Traefik was doing this with `redirectregex.permanent=false`, which answers 307.
+# A temporary redirect does not consolidate ranking signals, so every canonical
+# on the site named a URL that only ever redirects. Coolify regenerates its
+# Traefik labels on every deploy and hardcodes permanent=false, so pinning it
+# there would be overwritten; the redirect lives here instead, in version
+# control. This requires the app's `redirect` setting in Coolify to be `both`,
+# so Traefik routes the apex through to this container rather than redirecting
+# it first.
+server {
+    listen 80;
+    server_name openshorts.app;
+    return 301 https://www.openshorts.app$request_uri;
+}
+
+server {
+    # Explicitly the default server: the block above claims a specific
+    # server_name, and without this marker nginx would fall back to whichever
+    # block is declared first.
+    listen 80 default_server;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Redirects carry a relative Location. TLS ends at the reverse proxy, so this
+    # container only ever sees plain http and would otherwise write
+    # `Location: http://...`, sending every redirected visitor and crawler
+    # through an extra http->https hop. The host is already right by the time a
+    # request gets here (the apex is redirected above).
+    absolute_redirect off;
+
+    # Cache hashed assets aggressively; never cache index.html.
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # The public gallery and per-video pages are server-rendered by the backend
+    # and only exist on api.openshorts.app. The README has always linked them
+    # here, where they silently served the landing page instead. Send them to
+    # the host that actually has them rather than answering with the wrong page.
+    location /gallery {
+        return 301 https://api.openshorts.app$request_uri;
+    }
+    # /pricing is a static page (seo/pricing-page.js, emitted as pricing.html).
+    # The plan picker itself lives at #/pricing (hash routing), and
+    # /pricing?plan=starter or ?src=... are app deep links (emails, API/MCP
+    # errors, the page's own plan buttons): a request carrying `plan` or `src`
+    # goes to the picker with its query intact. Anything else, utm_* included
+    # (AI answers add utm_source), gets the page. /pricing/ and /pricing.html
+    # 301 to the clean path with the query.
+    location = /pricing {
+        if ($arg_plan) {
+            return 301 /#/pricing?$args;
+        }
+        if ($arg_src) {
+            return 301 /#/pricing?$args;
+        }
+        try_files /pricing.html =404;
+        add_header Cache-Control "no-store, must-revalidate" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+    }
+    location ~ ^/pricing(\.html|/)$ {
+        return 301 /pricing$is_args$args;
+    }
+
+    # Pages moved into the topic clusters (/platforms, /use-cases, /how-to).
+    # Same pattern as the retired pages below: the clean path, its .html file
+    # and a trailing slash all redirect, and the query rides along.
+    location ~ ^/youtube-clip-maker(\.html|/)?$ {
+        return 301 /platforms/youtube$is_args$args;
+    }
+    location ~ ^/youtube-shorts-maker(\.html|/)?$ {
+        return 301 /platforms/youtube-shorts$is_args$args;
+    }
+    location ~ ^/tiktok-clip-maker(\.html|/)?$ {
+        return 301 /platforms/tiktok$is_args$args;
+    }
+    location ~ ^/ai-reel-generator(\.html|/)?$ {
+        return 301 /platforms/instagram-reels$is_args$args;
+    }
+    location ~ ^/twitch-clip-maker(\.html|/)?$ {
+        return 301 /platforms/twitch$is_args$args;
+    }
+    location ~ ^/kick-clip-maker(\.html|/)?$ {
+        return 301 /platforms/kick$is_args$args;
+    }
+    location ~ ^/sermon-clip-maker(\.html|/)?$ {
+        return 301 /use-cases/sermons$is_args$args;
+    }
+    location ~ ^/how-to-clip-a-youtube-video(\.html|/)?$ {
+        return 301 /how-to/clip-a-youtube-video$is_args$args;
+    }
+
+    # Retired pages consolidated into the page that answers the same query.
+    # The clean path, its .html file and a trailing slash all redirect; the
+    # query (utm_*) rides along, before the fragment.
+    location ~ ^/opus-pro(\.html|/)?$ {
+        return 301 "/opus-clip-pricing$is_args$args#pro";
+    }
+    location ~ ^/opus-clip-free-alternative(\.html|/)?$ {
+        return 301 /alternatives/opus-clip$is_args$args;
+    }
+    location ~ ^/free-ai-clip-generator-no-watermark(\.html|/)?$ {
+        return 301 /free-ai-clip-generator$is_args$args;
+    }
+    # Dec 2026: the Autopilot page answered the same "clip my YouTube videos"
+    # query as the YouTube clipper, which now carries it as a section; the
+    # video-to-text and review satellites folded into the pages they split
+    # the brand query with.
+    location ~ ^/auto-clip(\.html|/)?$ {
+        return 301 "/platforms/youtube$is_args$args#autopilot";
+    }
+    location ~ ^/vizard-ai-video-to-text(\.html|/)?$ {
+        return 301 "/vizard-ai$is_args$args#video-to-text";
+    }
+    location ~ ^/submagic-reviews(\.html|/)?$ {
+        return 301 /alternatives/submagic$is_args$args;
+    }
+    # The open source pitch, licence and stack now live in a section of the
+    # self-hosting guide, which already won the query.
+    location ~ ^/open-source-video-clipper(\.html|/)?$ {
+        return 301 "/self-hosted-ai-clip-maker$is_args$args#open-source-video-clipper";
+    }
+    location /video/ {
+        return 301 https://api.openshorts.app$request_uri;
+    }
+
+    # index.html must NOT be cached — it points at the hashed asset bundle, so a
+    # stale cached copy keeps loading the previous deploy's JS. (nginx add_header
+    # doesn't inherit into a location that sets its own, so the security headers
+    # are repeated here.)
+    #
+    # $uri.html comes before $uri/ so the build-time SEO pages
+    # (/alternatives/opus-clip and friends) are served at their clean path with a
+    # 200. Resolving them as directories instead would make nginx 301 to a
+    # trailing-slash URL, so every canonical would point at a redirect.
+    #
+    # Unknown paths get a real 404, not the SPA shell. The app routes entirely
+    # through the hash (#/pricing, #/auth/callback), which never reaches the
+    # server, so there is no deep link that needs the fallback — and answering
+    # 200 with identical markup for every made-up path made the whole site look
+    # like one page duplicated infinitely to a crawler.
+    #
+    # A trailing slash is stripped with a 301 first: /alternatives/ would
+    # otherwise resolve to the directory that holds the cluster's pages (403)
+    # and /mcp/ to nothing (404). Every segment must be non-empty, so the
+    # target can never start with // (a protocol-relative, off-site redirect).
+    location / {
+        rewrite ^/([^/]+(?:/[^/]+)*)/$ /$1 permanent;
+        try_files $uri $uri.html $uri/ =404;
+        add_header Cache-Control "no-store, must-revalidate" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+    }
+
+    error_page 404 /404.html;
+    location = /404.html {
+        internal;
+        add_header Cache-Control "no-store, must-revalidate" always;
+    }
+
+    # Basic security headers.
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+}
+
+{
+  "name": "openshorts-app",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@remotion/media": "^4.0.447",
+    "@remotion/media-utils": "^4.0.447",
+    "@remotion/player": "^4.0.447",
+    "@remotion/web-renderer": "^4.0.447",
+    "lucide-react": "^0.344.0",
+    "mediabunny": "^1.39.2",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "remotion": "^4.0.447",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/react": "^18.2.64",
+    "@types/react-dom": "^18.2.21",
+    "@vitejs/plugin-react": "^4.2.1",
+    "autoprefixer": "^10.4.23",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "eslint-plugin-react-refresh": "^0.4.26",
+    "globals": "^15.15.0",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^3.4.19",
+    "vite": "^4.5.3"
+  }
+}
+
+export default {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+}
+
+# React + Vite
+
+This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+
+Currently, two official plugins are available:
+
+- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+
+## React Compiler
+
+The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+
+## Expanding the ESLint configuration
+
+If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: [
+    "./index.html",
+    "./src/**/*.{js,ts,jsx,tsx}",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        // Lumen · Night Foundry — values mirror tokens.css (kept literal so
+        // Tailwind alpha modifiers like bg-brass/10 compile)
+        paper: "oklch(13% 0.014 265 / <alpha-value>)",
+        paper2: "oklch(16.5% 0.015 265 / <alpha-value>)",
+        paper3: "oklch(20% 0.016 265 / <alpha-value>)",
+        ink: "oklch(96% 0.006 262 / <alpha-value>)",
+        ink2: "oklch(86% 0.01 262 / <alpha-value>)",
+        muted: "oklch(64% 0.012 262 / <alpha-value>)",
+        brass: "oklch(76% 0.17 50 / <alpha-value>)",
+        brassink: "oklch(17% 0.03 50 / <alpha-value>)",
+        coral: "oklch(68% 0.16 18 / <alpha-value>)",
+        ok: "oklch(75% 0.11 150 / <alpha-value>)",
+        warn: "oklch(78% 0.14 75 / <alpha-value>)",
+        danger: "oklch(66% 0.18 25 / <alpha-value>)",
+        // legacy aliases so untouched files degrade gracefully
+        background: "oklch(13% 0.014 265 / <alpha-value>)",
+        surface: "oklch(16.5% 0.015 265 / <alpha-value>)",
+        primary: "oklch(76% 0.17 50 / <alpha-value>)",
+        accent: "oklch(68% 0.16 18 / <alpha-value>)",
+      },
+      fontFamily: {
+        display: "var(--font-display)",
+        body: "var(--font-body)",
+        sans: "var(--font-body)",
+        serif: "var(--font-display)",
+        mono: "var(--font-mono)",
+      },
+      borderColor: {
+        rule: "var(--color-rule)",
+        rule2: "var(--color-rule-2)",
+      },
+      borderRadius: {
+        card: "var(--radius-card)",
+        input: "var(--radius-input)",
+      },
+      fontSize: {
+        micro: ["10.5px", { letterSpacing: "0.10em" }],
+      },
+      transitionTimingFunction: {
+        out: "var(--ease-out)",
+      },
+      animation: {
+        'pulse-slow': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+        'fade': 'fadeIn 0.4s var(--ease-out)',
+        // mobile shell: the nav drawer flies in from the edge, sheets rise
+        'slide-in-left': 'slideInLeft 0.24s var(--ease-out)',
+        'sheet-up': 'sheetUp 0.26s var(--ease-out)',
+      },
+      keyframes: {
+        fadeIn: {
+          from: { opacity: '0' },
+          to: { opacity: '1' },
+        },
+        slideInLeft: {
+          from: { transform: 'translateX(-100%)' },
+          to: { transform: 'translateX(0)' },
+        },
+        sheetUp: {
+          from: { transform: 'translateY(12px)', opacity: '0' },
+          to: { transform: 'translateY(0)', opacity: '1' },
+        },
+      },
+    },
+  },
+  plugins: [],
+}
+
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import seo from './vite-plugin-seo'
+
+// Backend target for the dev proxy. Defaults to the docker-compose service
+// name; set VITE_PROXY_TARGET=http://localhost:8000 to run the dev server on
+// the host against a backend reachable at localhost (no CORS, same-origin).
+const backend = process.env.VITE_PROXY_TARGET || 'http://backend:8000'
+const renderer = process.env.VITE_RENDER_TARGET || 'http://renderer:3100'
+
+// https://vitejs.dev/config/
+export default defineConfig({
+  // seo() runs on build only. It injects the crawler-visible homepage content
+  // into #root and emits the static /alternatives pages, sitemap.xml and
+  // llms.txt. See vite-plugin-seo.js.
+  plugins: [react(), seo()],
+  // The free tools (/youtube-transcript-generator and friends) are static
+  // pages emitted by seo(); their behaviour ships as small standalone entries
+  // with no React in them. vite-plugin-seo.js finds each entry's hashed file
+  // name in the bundle and adds the <script> to its page.
+  build: {
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        'tool-transcript': 'tools/transcript.js',
+        'tool-metadata': 'tools/metadata.js',
+        'tool-vertical': 'tools/vertical.js',
+        'tool-paste-link': 'tools/paste-link.js',
+      },
+    },
+  },
+  server: {
+    allowedHosts: [
+      'openshorts.app',
+      'www.openshorts.app'
+    ],
+    proxy: {
+      '/api': { target: backend, changeOrigin: true },
+      '/videos': { target: backend, changeOrigin: true },
+      '/thumbnails': { target: backend, changeOrigin: true },
+      '/gallery': { target: backend, changeOrigin: true },
+      '/video': { target: backend, changeOrigin: true },
+      '/render': { target: renderer, changeOrigin: true },
+    }
+  }
+})
